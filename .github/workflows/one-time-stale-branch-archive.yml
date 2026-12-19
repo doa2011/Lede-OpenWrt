@@ -1,0 +1,102 @@
+name: Archive confirmed stale branches
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Create archive tags and remove exactly the approved stale branches
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: read
+  actions: read
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APPLY: ${{ inputs.apply }}
+    steps:
+      - name: Verify and archive audited branch heads
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile, urllib.parse, urllib.request, urllib.error
+          items = [{"repo":"doa2011/Lede-OpenWrt","branch":"patch-1","sha":"8a9cdebe49c183d4dd619a7d760cd7e5f4d15d0a","tag":"archive/2026-12-20/patch-1","default":"main","commit_date":"2024-10-19T05:11:24Z"}]
+          repo = os.environ['GITHUB_REPOSITORY']
+          apply = os.environ.get('APPLY', 'false').lower() == 'true'
+          if not items or any(x['repo'].lower() != repo.lower() for x in items):
+              raise SystemExit('Unexpected repository')
+          base = 'https://api.github.com/repos/' + repo
+          headers = {'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                     'Accept': 'application/vnd.github+json',
+                     'X-GitHub-Api-Version': '2022-11-28'}
+          def call(path, method='GET', data=None, allow_missing=False):
+              req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data is not None else None,
+                                           headers={**headers, 'Content-Type':'application/json'}, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw=r.read()
+                      return json.loads(raw) if raw else None
+              except urllib.error.HTTPError as e:
+                  if allow_missing and e.code == 404:
+                      return None
+                  raise
+          def segment(s):
+              return urllib.parse.quote(s, safe='/')
+          def ref(kind, name):
+              return call('/git/ref/' + kind + '/' + segment(name), allow_missing=True)
+          def check(item):
+              info = call('/branches/' + urllib.parse.quote(item['branch'], safe=''))
+              if info.get('protected') or info['commit']['sha'] != item['sha']:
+                  raise RuntimeError('Branch changed or protected: ' + item['branch'])
+              if call('')['default_branch'] == item['branch']:
+                  raise RuntimeError('Refusing default branch')
+              for field in ('head', 'base'):
+                  value = repo.split('/')[0] + ':' + item['branch'] if field=='head' else item['branch']
+                  req = '/pulls?' + urllib.parse.urlencode({'state':'open',field:value,'per_page':1})
+                  if call(req):
+                      raise RuntimeError('Open pull request references ' + item['branch'])
+              run = call('/actions/runs?' + urllib.parse.urlencode({'branch':item['branch'],'per_page':100}))
+              if any(r['status'] != 'completed' for r in run['workflow_runs']):
+                  raise RuntimeError('Branch has active CI: ' + item['branch'])
+              old = ref('tags', item['tag'])
+              if old and (old['object']['type']!='commit' or old['object']['sha'] != item['sha']):
+                  raise RuntimeError('Conflicting archive tag: ' + item['tag'])
+              return old
+
+          # All branches must pass preflight before any write.
+          for item in items:
+              check(item)
+              print('Eligible:', item['branch'], item['sha'], item['tag'], flush=True)
+          if not apply:
+              print('Preview only; no writes')
+              raise SystemExit(0)
+          # Create and verify ALL archive tags before deleting ANY branch.
+          for item in items:
+              if not ref('tags',item['tag']):
+                  call('/git/refs', 'POST', {'ref':'refs/tags/'+item['tag'], 'sha':item['sha']})
+              tag = ref('tags',item['tag'])
+              if not tag or tag['object']['type']!='commit' or tag['object']['sha'] != item['sha']:
+                  raise RuntimeError('Archive verification failed: ' + item['tag'])
+              print('Archived:',item['tag'],item['sha'],flush=True)
+          # Explicit force-with-lease protects against concurrent branch changes.
+          with tempfile.TemporaryDirectory() as directory:
+              subprocess.run(['git','init','-q',directory],check=True)
+              subprocess.run(['gh','auth','setup-git'],check=True)
+              subprocess.run(['git','-C',directory,'remote','add','origin','https://github.com/'+repo+'.git'],check=True)
+              for item in items:
+                  check(item)
+                  branchref = 'refs/heads/'+item['branch']
+                  subprocess.run(['git','-C',directory,'push','--force-with-lease='+branchref+':'+item['sha'],'origin',':'+branchref],check=True)
+                  if ref('heads',item['branch']) is not None:
+                      raise RuntimeError('Branch still exists: '+item['branch'])
+                  tag = ref('tags',item['tag'])
+                  if not tag or tag['object']['sha'] != item['sha']:
+                      raise RuntimeError('Archive verification failed after deletion')
+                  print('Verified deleted:',item['branch'], 'archive:',item['tag'],flush=True)
+          PY
